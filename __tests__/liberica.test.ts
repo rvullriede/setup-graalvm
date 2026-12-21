@@ -1,7 +1,6 @@
 import * as liberica from '../src/liberica'
 import * as c from '../src/constants'
 import * as path from 'path'
-import * as semver from 'semver'
 import { expect, test } from '@jest/globals'
 import { fileURLToPath } from 'url'
 
@@ -28,6 +27,11 @@ test('find latest JDK version', async () => {
   // Outdated major version
   await expectLatestToFail('20')
 
+  // Tags with four or five numeric parts, such as 21.0.13.1+6 and 25.0.5.0.3+6
+  await expectLatestToBe('21.0.13', atLeast('21.0.13+6'))
+  await expectLatestToBe('25.0.5', upToBuild('25.0.5.0.3+6'))
+  await expectLatestToBe('25.0.5.0.3+6', exactly('25.0.5.0.3+6'))
+
   // Outdated CPU versions
   await expectLatestToFail('11.0.2') // should not resolve to 11.0.22
   await expectLatestToFail('17.0.1') // should not resolve to 17.0.10
@@ -43,50 +47,55 @@ test('find asset URL', async () => {
   await expectURL('11.0.22+12', '', 'bellsoft-liberica-vm-openjdk11.0.22')
   await expectURL('17.0.10+13', 'jdk', 'bellsoft-liberica-vm-openjdk17.0.10')
 
+  // The asset names carry extra version parts: bellsoft-liberica-vm-openjdk21.0.13.0.3+6-23.1.13+1-<platform>
+  await expectURL('21.0.13+6', 'jdk', 'bellsoft-liberica-vm-openjdk21.0.13.0.3+6')
+
   if (!c.IS_LINUX) {
     // This check can fail on Linux because there's no `jdk+fx` package for aarch64 and/or musl
     await expectURL('21.0.2+14', 'jdk+fx', 'bellsoft-liberica-vm-full-openjdk21.0.2')
   }
 }, 10000)
 
-type verifier = (version: string, major: number, minor: number, patch: number) => void
+type verifier = (version: liberica.LibericaVersion) => void
+
+function parse(version: string): liberica.LibericaVersion {
+  const parsed = liberica.parseLibericaVersion(version)
+  if (!parsed) {
+    throw new Error(`Not a Liberica version: ${version}`)
+  }
+  return parsed
+}
 
 function atLeast(expectedMinVersion: string): verifier {
-  const expectedMajor = semver.major(expectedMinVersion)
-  return function (version: string, major: number, _minor: number, _patch: number) {
-    expect(major).toBe(expectedMajor)
-    if (semver.compareBuild(version, expectedMinVersion) < 0) {
-      throw new Error(`Version ${version} is older than ${expectedMinVersion}`)
+  const expected = parse(expectedMinVersion)
+  return function (version) {
+    expect(version.numbers[0]).toBe(expected.numbers[0])
+    if (liberica.compareLibericaVersions(version, expected) < 0) {
+      throw new Error(`Version ${version.text} is older than ${expectedMinVersion}`)
     }
   }
 }
 
 function upToBuild(expectedMinVersion: string): verifier {
-  const expectedMinor = semver.minor(expectedMinVersion)
-  const expectedPatch = semver.patch(expectedMinVersion)
+  const expected = parse(expectedMinVersion)
   const atLeastVerifier = atLeast(expectedMinVersion)
-  return function (version: string, major: number, minor: number, patch: number) {
-    atLeastVerifier(version, major, minor, patch)
-    expect(minor).toBe(expectedMinor)
-    expect(patch).toBe(expectedPatch)
+  return function (version) {
+    atLeastVerifier(version)
+    expect(version.numbers.slice(0, 3)).toEqual(expected.numbers.slice(0, 3))
   }
 }
 
 function exactly(expectedVersion: string): verifier {
-  return function (version: string, _major: number, _minor: number, _patch: number) {
-    if (semver.compareBuild(version, expectedVersion) != 0) {
-      throw new Error(`Expected version ${expectedVersion} but got ${version}`)
+  const expected = parse(expectedVersion)
+  return function (version) {
+    if (liberica.compareLibericaVersions(version, expected) != 0) {
+      throw new Error(`Expected version ${expectedVersion} but got ${version.text}`)
     }
   }
 }
 
 async function expectLatestToBe(pattern: string, verify: verifier) {
-  const result = await liberica.findLatestLibericaJavaVersion(pattern)
-  expect(semver.valid(result)).toBeDefined()
-  const major = semver.major(result)
-  const minor = semver.minor(result)
-  const patch = semver.patch(result)
-  verify(result, major, minor, patch)
+  verify(parse(await liberica.findLatestLibericaJavaVersion(pattern)))
 }
 
 async function expectLatestToFail(pattern: string) {
@@ -105,6 +114,32 @@ async function expectURL(javaVersion: string, javaPackage: string, expectedPrefi
   const url = await liberica.findLibericaURL(javaVersion, javaPackage)
   expect(url).toBeDefined()
   const parts = url.split('/')
-  const file = parts[parts.length - 1]
+  const file = decodeURIComponent(parts[parts.length - 1])
   expect(file.startsWith(expectedPrefix)).toBe(true)
 }
+
+test('parse and compare Liberica versions', () => {
+  expect(liberica.parseLibericaVersion('21.0.13+6')).toEqual({ text: '21.0.13+6', numbers: [21, 0, 13], build: 6 })
+  expect(liberica.parseLibericaVersion('25.0.5.0.3+6')?.numbers).toEqual([25, 0, 5, 0, 3])
+  expect(liberica.parseLibericaVersion('21')?.build).toBe(0)
+  expect(liberica.parseLibericaVersion('21.0.13+6-ea')).toBeUndefined()
+  expect(liberica.parseLibericaVersion('latest')).toBeUndefined()
+
+  const newer = (a: string, b: string) => liberica.compareLibericaVersions(parse(a), parse(b)) > 0
+  expect(newer('21.0.13.1+6', '21.0.13+6')).toBe(true)
+  expect(newer('21.0.13+7', '21.0.13+6')).toBe(true)
+  expect(newer('17.0.10+13', '17.0.9+11')).toBe(true) // numeric, not lexicographic
+  expect(newer('25.0.5.1+6', '25.0.5.0.3+6')).toBe(true)
+  expect(newer('21.0.13+6', '21.0.13.0.0+6')).toBe(false)
+  expect(newer('21.0.13.0.0+6', '21.0.13+6')).toBe(false)
+})
+
+test('match asset versions to tag versions', () => {
+  const matches = (asset: string, tag: string) => liberica.assetVersionMatches(parse(asset), parse(tag))
+  expect(matches('21.0.13.0.3+6', '21.0.13+6')).toBe(true)
+  expect(matches('21.0.12+11', '21.0.12+11')).toBe(true)
+  expect(matches('21.0.13.0.3+6', '21.0.13.0.3+6')).toBe(true)
+  expect(matches('17.0.10+13', '17.0.1+13')).toBe(false)
+  expect(matches('21.0.13.0.3+6', '21.0.13+7')).toBe(false)
+  expect(matches('21.0.13+6', '21.0.13.1+6')).toBe(false)
+})

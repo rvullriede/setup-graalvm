@@ -86819,35 +86819,61 @@ async function setUpLiberica(javaVersion, javaPackage) {
 }
 async function findLatestLibericaJavaVersion(javaVersion) {
     const matchingRefs = await getMatchingTags(LIBERICA_GH_USER, LIBERICA_RELEASES_REPO, `${LIBERICA_JDK_TAG_PREFIX}${javaVersion}`);
-    const noMatch = '0.0.1';
-    let bestMatch = noMatch;
+    let bestMatch;
     const prefixLength = `refs/tags/${LIBERICA_JDK_TAG_PREFIX}`.length;
     const patternLength = javaVersion.length;
     for (const matchingRef of matchingRefs) {
-        const version = matchingRef.ref.substring(prefixLength);
-        if (semverExports.valid(version) &&
+        const tagVersion = matchingRef.ref.substring(prefixLength);
+        const version = parseLibericaVersion(tagVersion);
+        if (version &&
             // pattern '17.0.1' should match '17.0.1+12' but not '17.0.10'
-            (version.length <= patternLength || !isDigit(version.charAt(patternLength))) &&
-            semverExports.compareBuild(version, bestMatch) == 1) {
+            (tagVersion.length <= patternLength || !isDigit(tagVersion.charAt(patternLength))) &&
+            (!bestMatch || compareLibericaVersions(version, bestMatch) > 0)) {
             bestMatch = version;
         }
     }
-    if (bestMatch === noMatch) {
+    if (!bestMatch) {
         throw new Error(`Unable to find the latest version for JDK${javaVersion}. Please make sure the java-version is set correctly. ${ERROR_HINT}`);
     }
-    return bestMatch;
+    return bestMatch.text;
 }
 async function findLibericaURL(javaVersion, javaPackage) {
     const release = await getTaggedRelease(LIBERICA_GH_USER, LIBERICA_RELEASES_REPO, LIBERICA_JDK_TAG_PREFIX + javaVersion);
     const platform = determinePlatformPart();
-    const assetPrefix = `${LIBERICA_VM_PREFIX}${determineVariantPart(javaPackage)}openjdk${javaVersion}`;
+    const assetPrefix = `${LIBERICA_VM_PREFIX}${determineVariantPart(javaPackage)}openjdk`;
     const assetSuffix = `-${platform}${GRAALVM_FILE_EXTENSION}`;
+    const version = parseLibericaVersion(javaVersion);
     for (const asset of release.assets) {
-        if (asset.name.startsWith(assetPrefix) && asset.name.endsWith(assetSuffix)) {
-            return asset.browser_download_url;
+        if (version && asset.name.startsWith(assetPrefix) && asset.name.endsWith(assetSuffix)) {
+            const assetVersion = parseLibericaVersion(asset.name.substring(assetPrefix.length).split('-')[0]);
+            if (assetVersion && assetVersionMatches(assetVersion, version)) {
+                return asset.browser_download_url;
+            }
         }
     }
     throw new Error(`Unable to find asset for java-version: ${javaVersion}, java-package: ${javaPackage}, platform: ${platform}. ${ERROR_REQUEST}`);
+}
+function parseLibericaVersion(text) {
+    const match = /^(\d+(?:\.\d+)*)(?:\+(\d+))?$/.exec(text);
+    if (!match) {
+        return undefined;
+    }
+    return { text, numbers: match[1].split('.').map(Number), build: match[2] ? Number(match[2]) : 0 };
+}
+function compareLibericaVersions(a, b) {
+    const length = Math.max(a.numbers.length, b.numbers.length);
+    for (let i = 0; i < length; i++) {
+        const difference = (a.numbers[i] ?? 0) - (b.numbers[i] ?? 0);
+        if (difference !== 0) {
+            return difference;
+        }
+    }
+    return a.build - b.build;
+}
+// Asset names may carry extra parts after the tag's version: tag 21.0.13+6 has assets named 21.0.13.0.3+6.
+function assetVersionMatches(assetVersion, tagVersion) {
+    return (assetVersion.build === tagVersion.build &&
+        tagVersion.numbers.every((number, index) => assetVersion.numbers[index] === number));
 }
 function determineToolName(javaVersion, javaPackage) {
     const variant = determineVariantPart(javaPackage);
